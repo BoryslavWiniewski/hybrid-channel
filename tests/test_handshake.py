@@ -3,6 +3,8 @@ import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().par
 import hashlib
 import socket
 import struct
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -137,7 +139,7 @@ def test_round_trip_both_ways_across_a_rekey(pair, background, rekey_after):
     pending = background(server_handshake, server_sock, BOB, ALICE.fingerprint, rekey_after)
     client = client_handshake(client_sock, ALICE, BOB.fingerprint.upper(), rekey_after)
     server = pending.result(TIMEOUT)
-    for i in range(10):
+    for i in range(rekey_after + 5):  # always crosses at least one rekey
         client.send(b"ping %d" % i)
         assert server.recv() == b"ping %d" % i
         server.send(b"pong %d" % i)
@@ -272,9 +274,9 @@ def good_hello():
     [
         (lambda suite, kem, x: suite + x, "must be 1273 bytes, got 89"),
         (lambda suite, kem, x: suite + kem[:-1] + x, "must be 1273 bytes, got 1272"),
-        (lambda suite, kem, x: suite + b"\xff" * len(kem) + x, "handshake failed"),
+        (lambda suite, kem, x: suite + b"\xff" * len(kem) + x, "peer sent an invalid value"),
         (lambda suite, kem, x: suite.replace(b"X25519MLKEM768", b"X25519ONLY----") + kem + x, "unsupported suite"),
-        (lambda suite, kem, x: suite + kem + bytes(32), "handshake failed"),
+        (lambda suite, kem, x: suite + kem + bytes(32), "peer sent an invalid value"),
     ],
     ids=["omitted", "truncated", "not-a-valid-key", "other-suite", "zero-x25519"],
 )
@@ -289,7 +291,7 @@ def test_bad_client_hello_rejected(pair, change, reason):
     [
         (lambda body: body[KEM_CIPHERTEXT:], "must be 6381 bytes, got 5293"),
         (lambda body: body[1:], "must be 6381 bytes, got 6380"),
-        (lambda body: body[:KEM_CIPHERTEXT] + bytes(32) + body[KEM_CIPHERTEXT + 32 :], "handshake failed"),
+        (lambda body: body[:KEM_CIPHERTEXT] + bytes(32) + body[KEM_CIPHERTEXT + 32 :], "peer sent an invalid value"),
     ],
     ids=["omitted", "truncated", "zero-x25519"],
 )
@@ -357,6 +359,57 @@ def test_cut_connection_and_silent_peer_rejected(pair):
     ours, _silent = pair()
     ours.settimeout(0.05)
     assert_rejected(ours, lambda: server_handshake(ours, BOB, ALICE.fingerprint), "timed out")
+
+
+def drip(sock, data, pause, stop):
+    """Send one byte at a time, each well inside the socket timeout of the other side."""
+    for i in range(len(data)):
+        if stop.is_set():
+            return
+        try:
+            sock.sendall(data[i : i + 1])
+        except OSError:
+            return
+        time.sleep(pause)
+
+
+def test_slow_peer_cannot_stretch_the_handshake_past_one_timeout(pair, background):
+    """One byte every 0.1 s never trips a per-read timeout of 0.5 s; the whole handshake must still end in 0.5 s."""
+    ours, theirs = pair()
+    ours.settimeout(0.5)
+    stop = threading.Event()
+    background(drip, theirs, frame(HELLO, SUITE + bytes(KEM_PUBLIC + X25519)), 0.1, stop)
+    started = time.monotonic()
+    assert_rejected(ours, lambda: server_handshake(ours, BOB, ALICE.fingerprint), "timed out")
+    stop.set()
+    assert time.monotonic() - started < 2
+
+
+def test_slow_peer_cannot_stretch_one_message_past_one_timeout(pair, background):
+    client_sock, server_sock = pair()
+    pending = background(server_handshake, server_sock, BOB, ALICE.fingerprint)
+    client = client_handshake(client_sock, ALICE, BOB.fingerprint)
+    server = pending.result(TIMEOUT)
+    server_sock.settimeout(0.5)
+    stop = threading.Event()
+    background(drip, client_sock, bytes([0, 0, 0, 0, 40]) + bytes(40), 0.1, stop)
+    started = time.monotonic()
+    with pytest.raises(ChannelError, match="timed out"):
+        server.recv()
+    stop.set()
+    assert time.monotonic() - started < 2
+    assert server_sock.fileno() == -1
+
+
+def test_socket_timeout_is_back_after_a_handshake_and_a_message(pair, background):
+    client_sock, server_sock = pair()
+    pending = background(server_handshake, server_sock, BOB, ALICE.fingerprint)
+    client = client_handshake(client_sock, ALICE, BOB.fingerprint)
+    server = pending.result(TIMEOUT)
+    client.send(b"x")
+    assert server.recv() == b"x"
+    assert client_sock.gettimeout() == TIMEOUT
+    assert server_sock.gettimeout() == TIMEOUT
 
 
 @pytest.mark.parametrize("handshake", [client_handshake, server_handshake])

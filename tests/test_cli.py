@@ -117,6 +117,32 @@ def test_control_characters_are_escaped_on_the_terminal(keys, start_server):
     assert server.out.splitlines()[1:] == ["received: a\\x1b[31m\\nb"]
 
 
+def test_two_processes_keep_talking_across_the_default_rekey(keys, start_server):
+    """The default rekey interval is 1024 records per direction, so this crosses it in both directions."""
+    server_key, server_fp, client_key, client_fp = keys
+    server = start_server("--key", server_key, "--peer", client_fp, "--timeout", 20)
+    texts = [f"m{i}" for i in range(1100)]
+    sent = run(
+        "send", "--key", client_key, "--peer", server_fp, "--port", server.port(), "--timeout", 20, *texts
+    )
+    assert (sent.returncode, sent.stderr) == (0, "")
+    assert sent.stdout.splitlines() == [f"ack: {t}" for t in texts]
+    assert server.wait() == 0, server.err
+
+
+def test_missing_ml_kem_in_the_backend_is_an_error_line_not_a_traceback(monkeypatch, capsys):
+    from cryptography.exceptions import UnsupportedAlgorithm
+
+    def broken(args):
+        raise UnsupportedAlgorithm("no ML-KEM")
+
+    monkeypatch.setattr("hybrid_channel.__main__.keygen", broken)
+    assert main(["keygen", "--out", "unused.pem"]) == 1
+    captured = capsys.readouterr()
+    assert captured.err.startswith("error: this build of cryptography has no ML-KEM or ML-DSA")
+    assert "Traceback" not in captured.err
+
+
 @pytest.mark.parametrize("wrong_side", ["server", "client"])
 def test_unexpected_fingerprint_is_rejected(keys, start_server, wrong_side):
     server_key, server_fp, client_key, client_fp = keys

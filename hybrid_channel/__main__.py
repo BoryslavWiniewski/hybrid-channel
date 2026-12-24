@@ -9,6 +9,8 @@ import re
 import socket
 import sys
 
+from cryptography.exceptions import UnsupportedAlgorithm
+
 from .channel import MAX_MESSAGE_SIZE, ChannelError
 from .handshake import client_handshake, server_handshake
 from .identity import Identity, IdentityError
@@ -142,7 +144,7 @@ def _parser() -> argparse.ArgumentParser:
         type=_timeout,
         default=DEFAULT_TIMEOUT,
         metavar="SECONDS",
-        help="limit for each network wait (default %(default)s)",
+        help="limit for waiting for a connection, for the whole handshake and for each message (default %(default)s)",
     )
 
     p = commands.add_parser("keygen", parents=[passphrase], help="create an identity key and print its fingerprint")
@@ -168,6 +170,9 @@ def main(argv: list[str] | None = None) -> int:
         args.run(args)
     except UnicodeError:
         print("error: message is not valid UTF-8 text", file=sys.stderr)
+        return 1
+    except UnsupportedAlgorithm:
+        print("error: this build of cryptography has no ML-KEM or ML-DSA; install cryptography 51 or later", file=sys.stderr)
         return 1
     except (CliError, ChannelError, IdentityError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)

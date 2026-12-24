@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
 from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey, MLKEM768PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 
-from .channel import HEADER, REKEY_AFTER, Channel, ChannelError
+from .channel import HEADER, REKEY_AFTER, Channel, ChannelError, Deadline
 from .identity import PUBLIC_KEY_SIZE, Identity, fingerprint
 from .keyschedule import derive_traffic_keys
 
@@ -53,7 +53,7 @@ def client_handshake(
     checked this client. If it refuses the client, that shows up as a ChannelError on a later call.
     """
     expected = _check_arguments(peer_fingerprint, rekey_after)
-    with _close_on_failure(sock):
+    with _close_on_failure(sock), _whole_handshake(sock) as deadline:
         mlkem_key = MLKEM768PrivateKey.generate()
         x25519_key = X25519PrivateKey.generate()
         transcript = bytearray()
@@ -63,7 +63,7 @@ def client_handshake(
         _send(sock, transcript, CLIENT_HELLO, SUITE + mlkem_public + x25519_public)
 
         ciphertext, peer_x25519, server_id, signature = _receive(
-            sock, transcript, SERVER_HELLO, (MLKEM_CIPHERTEXT_SIZE, X25519_SIZE, PUBLIC_KEY_SIZE, SIGNATURE_SIZE)
+            sock, transcript, deadline, SERVER_HELLO, (MLKEM_CIPHERTEXT_SIZE, X25519_SIZE, PUBLIC_KEY_SIZE, SIGNATURE_SIZE)
         )
         _authenticate(server_id, expected, signature, transcript, SERVER_CONTEXT)
         mlkem_secret = mlkem_key.decapsulate(ciphertext)
@@ -82,10 +82,10 @@ def server_handshake(
     Set a timeout on the socket first. When this returns, both sides are authenticated.
     """
     expected = _check_arguments(peer_fingerprint, rekey_after)
-    with _close_on_failure(sock):
+    with _close_on_failure(sock), _whole_handshake(sock) as deadline:
         transcript = bytearray()
         suite, peer_mlkem, peer_x25519 = _receive(
-            sock, transcript, CLIENT_HELLO, (len(SUITE), MLKEM_PUBLIC_SIZE, X25519_SIZE)
+            sock, transcript, deadline, CLIENT_HELLO, (len(SUITE), MLKEM_PUBLIC_SIZE, X25519_SIZE)
         )
         if suite != SUITE:
             raise HandshakeError("unsupported suite")
@@ -98,7 +98,7 @@ def server_handshake(
             sock, transcript, SERVER_HELLO, ciphertext + x25519_public + identity.public_bytes, identity, SERVER_CONTEXT
         )
 
-        client_id, signature = _receive(sock, transcript, CLIENT_AUTH, (PUBLIC_KEY_SIZE, SIGNATURE_SIZE))
+        client_id, signature = _receive(sock, transcript, deadline, CLIENT_AUTH, (PUBLIC_KEY_SIZE, SIGNATURE_SIZE))
         _authenticate(client_id, expected, signature, transcript, CLIENT_CONTEXT)
         keys = derive_traffic_keys(mlkem_secret, x25519_secret, hashlib.sha256(transcript).digest())
         return Channel(sock, keys.server_to_client, keys.client_to_server, rekey_after)
@@ -114,13 +114,29 @@ def _check_arguments(peer_fingerprint: str, rekey_after: int) -> str:
 
 
 @contextmanager
+def _whole_handshake(sock: socket.socket):
+    """The socket's timeout is the time allowed for the whole handshake, not for each read."""
+    deadline = Deadline(sock)
+    try:
+        yield deadline
+    finally:
+        deadline.restore()
+
+
+@contextmanager
 def _close_on_failure(sock: socket.socket):
     try:
         yield
-    except (OSError, ValueError) as e:
-        # ValueError: the library refused a peer's key, for example a low-order X25519 point.
+    except TimeoutError:
+        sock.close()
+        raise HandshakeError("handshake failed: timed out") from None
+    except OSError as e:
         sock.close()
         raise HandshakeError(f"handshake failed: {e}") from e
+    except ValueError as e:
+        # The library refused a peer's value, for example a malformed ML-KEM key or a low-order X25519 point.
+        sock.close()
+        raise HandshakeError(f"handshake failed: peer sent an invalid value ({e})") from e
     except BaseException:
         sock.close()
         raise
@@ -140,15 +156,17 @@ def _send_signed(
     _send(sock, transcript, kind, body + signature)
 
 
-def _receive(sock: socket.socket, transcript: bytearray, kind: int, sizes: tuple[int, ...]) -> list[bytes]:
+def _receive(
+    sock: socket.socket, transcript: bytearray, deadline: Deadline, kind: int, sizes: tuple[int, ...]
+) -> list[bytes]:
     """Read one message of exactly this type and size, add it to the transcript and split it into fields."""
-    header = _read(sock, HEADER.size)
+    header = _read(sock, HEADER.size, deadline)
     got_kind, length = HEADER.unpack(header)
     if got_kind != kind:
         raise HandshakeError(f"expected message type {kind:#x}, got {got_kind:#x}")
     if length != sum(sizes):
         raise HandshakeError(f"message type {kind:#x} must be {sum(sizes)} bytes, got {length}")
-    body = _read(sock, length)
+    body = _read(sock, length, deadline)
     transcript += header + body
     fields, start = [], 0
     for size in sizes:
@@ -168,9 +186,10 @@ def _authenticate(public_key: bytes, expected: str, signature: bytes, transcript
         raise HandshakeError("peer signature is not valid") from None
 
 
-def _read(sock: socket.socket, size: int) -> bytes:
+def _read(sock: socket.socket, size: int, deadline: Deadline) -> bytes:
     data = bytearray()
     while len(data) < size:
+        deadline.apply()
         chunk = sock.recv(size - len(data))
         if not chunk:
             raise HandshakeError("connection cut during the handshake")

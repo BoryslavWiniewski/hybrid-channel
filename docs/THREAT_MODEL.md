@@ -41,7 +41,9 @@ These are design goals. The tests exercise specific attacks; they are not a proo
   key in that direction for that connection.
 - **Keys left in memory.** Python cannot guarantee that old keys are erased.
 - **Denial of service.** An attacker can cut or block connections. `serve` handles one connection and then exits, so any
-  local process that connects first can use it up.
+  local process that connects first can use it up. The `--timeout` limits how long a peer may take for the whole
+  handshake and for each message, so a peer that sends one byte at a time cannot hold the connection open for long, but
+  it can still hold it for that long.
 - **Deniability.** Handshake signatures can serve as evidence that an identity key took part in a connection.
 
 There are no side-channel claims: resistance to timing, cache, power or fault attacks was not tested. There has been no

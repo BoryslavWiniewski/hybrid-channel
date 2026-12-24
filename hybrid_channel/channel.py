@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import socket
 import struct
+import time
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -25,6 +26,34 @@ REKEY_AFTER = 1024  # records per direction, close records included
 
 class ChannelError(Exception):
     """The channel failed or is closed. It cannot be used again."""
+
+
+class Deadline:
+    """One time budget for several reads on a socket: the socket's own timeout, counted from now.
+
+    Without it a peer that sends one byte just inside each timeout could keep a read open for hours.
+    A socket with no timeout has no deadline. Call apply() before every recv and restore() at the end.
+    """
+
+    def __init__(self, sock: socket.socket):
+        self._sock = sock
+        self._limit = sock.gettimeout()
+        self._end = time.monotonic() + self._limit if self._limit else None
+
+    def apply(self) -> None:
+        """Raise TimeoutError when the budget is used up, else shorten the socket timeout to what is left."""
+        if self._end is None:
+            return
+        left = self._end - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("timed out")
+        self._sock.settimeout(min(left, self._limit))
+
+    def restore(self) -> None:
+        try:
+            self._sock.settimeout(self._limit)
+        except OSError:  # the socket was closed after a failure
+            pass
 
 
 class _Direction:
@@ -61,7 +90,7 @@ class _Direction:
 class Channel:
     """Send and receive whole messages. Not thread-safe.
 
-    Both sides must use the same rekey_after. Timeouts are those of the socket. Any error while sending
+    Both sides must use the same rekey_after. The socket's timeout is the time allowed for one whole message to arrive, not for each byte. Any error while sending
     or receiving, including a timeout, closes the channel for good.
     """
 
@@ -95,13 +124,17 @@ class Channel:
         self._check_open()
         if self._peer_closed:
             return None
-        header = self._read(HEADER.size)
-        kind, length = HEADER.unpack(header)
-        if kind not in (DATA, CLOSE):
-            raise self._fail("unknown record type")
-        if not TAG_SIZE <= length <= MAX_MESSAGE_SIZE + TAG_SIZE:
-            raise self._fail(f"record size {length} is out of range")
-        body = self._read(length)
+        deadline = Deadline(self._sock)  # the whole record must arrive within one timeout
+        try:
+            header = self._read(HEADER.size, deadline)
+            kind, length = HEADER.unpack(header)
+            if kind not in (DATA, CLOSE):
+                raise self._fail("unknown record type")
+            if not TAG_SIZE <= length <= MAX_MESSAGE_SIZE + TAG_SIZE:
+                raise self._fail(f"record size {length} is out of range")
+            body = self._read(length, deadline)
+        finally:
+            deadline.restore()
         try:
             plaintext = self._receiving.open(header, body)
         except InvalidTag:
@@ -137,10 +170,11 @@ class Channel:
         self._sock.close()
         return ChannelError(reason)
 
-    def _read(self, size: int) -> bytes:
+    def _read(self, size: int, deadline: Deadline) -> bytes:
         data = bytearray()
         while len(data) < size:
             try:
+                deadline.apply()
                 chunk = self._sock.recv(size - len(data))
             except OSError as e:
                 raise self._fail(f"receive failed: {e}") from e
