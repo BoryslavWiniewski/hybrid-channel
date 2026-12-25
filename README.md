@@ -16,4 +16,4 @@ python -m venv .venv
 .venv\Scripts\python -m pytest -q
 ```
 ## Credits
-Lead: Borys. Design direction. Built with Claude.
+Lead: Borys. Design direction and code review. Built with Claude.
